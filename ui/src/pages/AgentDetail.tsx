@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, Link, Navigate, useBeforeUnload } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { agentsApi, type AgentKey, type ClaudeLoginResult, type AvailableSkill } from "../api/agents";
+import { agentsApi, type AgentKey, type ClaudeLoginResult } from "../api/agents";
 import { budgetsApi } from "../api/budgets";
 import { heartbeatsApi } from "../api/heartbeats";
 import { ApiError } from "../api/client";
@@ -82,6 +82,50 @@ const runStatusIcons: Record<string, { icon: typeof CheckCircle2; color: string 
   timed_out: { icon: Timer, color: "text-orange-600 dark:text-orange-400" },
   cancelled: { icon: Slash, color: "text-neutral-500 dark:text-neutral-400" },
 };
+
+const SUPERPOWERS_CATEGORIES = [
+  {
+    name: "Process",
+    skills: [
+      { id: "brainstorming", name: "Brainstorming", description: "Explore user intent, requirements and design before implementation" },
+      { id: "writing-plans", name: "Writing Plans", description: "Break work into bite-sized tasks with exact file paths, code, and verification steps" },
+      { id: "executing-plans", name: "Executing Plans", description: "Execute implementation plans in a separate session with review checkpoints" },
+      { id: "subagent-driven-development", name: "Subagent-Driven Development", description: "Dispatch fresh subagent per task with two-stage review (spec then quality)" },
+    ],
+  },
+  {
+    name: "Implementation",
+    skills: [
+      { id: "test-driven-development", name: "Test-Driven Development", description: "Write the test first, watch it fail, write minimal code to pass" },
+      { id: "dispatching-parallel-agents", name: "Dispatching Parallel Agents", description: "Delegate independent tasks to specialized agents working concurrently" },
+      { id: "using-git-worktrees", name: "Using Git Worktrees", description: "Create isolated workspaces for parallel development branches" },
+    ],
+  },
+  {
+    name: "Review",
+    skills: [
+      { id: "requesting-code-review", name: "Requesting Code Review", description: "Pre-review checklist before merging to verify work meets requirements" },
+      { id: "receiving-code-review", name: "Receiving Code Review", description: "Evaluate feedback with technical rigor, not performative agreement" },
+      { id: "finishing-a-development-branch", name: "Finishing a Branch", description: "Verify tests, present options (merge/PR/keep/discard), clean up worktree" },
+    ],
+  },
+  {
+    name: "Debugging",
+    skills: [
+      { id: "systematic-debugging", name: "Systematic Debugging", description: "4-phase root cause process — find root cause before attempting fixes" },
+      { id: "verification-before-completion", name: "Verification Before Completion", description: "Run verification commands and confirm output before making success claims" },
+    ],
+  },
+  {
+    name: "Meta",
+    skills: [
+      { id: "using-superpowers", name: "Using Superpowers", description: "How to find and use skills — invoked at the start of every conversation" },
+      { id: "writing-skills", name: "Writing Skills", description: "Create new skills following TDD applied to process documentation" },
+    ],
+  },
+] as const;
+
+const ALL_SKILL_IDS = SUPERPOWERS_CATEGORIES.flatMap((c) => c.skills.map((s) => s.id));
 
 const REDACTED_ENV_VALUE = "***REDACTED***";
 const SECRET_ENV_KEY_RE =
@@ -701,8 +745,8 @@ export function AgentDetail() {
         crumbs.push({ label: `Run ${urlRunId.slice(0, 8)}` });
       } else if (activeView === "configuration") {
         crumbs.push({ label: "Configuration" });
-      // } else if (activeView === "skills") { // TODO: bring back later
-      //   crumbs.push({ label: "Skills" });
+      } else if (activeView === "skills") {
+        crumbs.push({ label: "Skills" });
       } else if (activeView === "runs") {
         crumbs.push({ label: "Runs" });
       } else if (activeView === "budget") {
@@ -862,7 +906,7 @@ export function AgentDetail() {
             items={[
               { value: "dashboard", label: "Dashboard" },
               { value: "configuration", label: "Configuration" },
-              // { value: "skills", label: "Skills" }, // TODO: bring back later
+              { value: "skills", label: "Skills" },
               { value: "runs", label: "Runs" },
               { value: "budget", label: "Budget" },
             ]}
@@ -955,11 +999,12 @@ export function AgentDetail() {
         />
       )}
 
-      {/* {activeView === "skills" && (
+      {activeView === "skills" && (
         <SkillsTab
           agent={agent}
+          companyId={resolvedCompanyId ?? undefined}
         />
-      )} */}{/* TODO: bring back later */}
+      )}
 
       {activeView === "runs" && (
         <RunsTab
@@ -1427,74 +1472,99 @@ function ConfigurationTab({
   );
 }
 
-function SkillsTab({ agent }: { agent: Agent }) {
-  const instructionsPath =
-    typeof agent.adapterConfig?.instructionsFilePath === "string" && agent.adapterConfig.instructionsFilePath.trim().length > 0
-      ? agent.adapterConfig.instructionsFilePath
-      : null;
-  const { data, isLoading, error } = useQuery({
-    queryKey: queryKeys.skills.available,
-    queryFn: () => agentsApi.availableSkills(),
+function SkillsTab({ agent, companyId }: { agent: Agent; companyId?: string }) {
+  const queryClient = useQueryClient();
+  const superpowersSkills = (agent.metadata as Record<string, unknown> | null)?.superpowersSkills as
+    | Record<string, boolean>
+    | undefined;
+
+  const isSkillEnabled = (skillId: string) => superpowersSkills?.[skillId] !== false;
+
+  const enabledCount = ALL_SKILL_IDS.filter(isSkillEnabled).length;
+
+  const updateAgent = useMutation({
+    mutationFn: (data: Record<string, unknown>) => agentsApi.update(agent.id, data, companyId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.urlKey) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(agent.id) });
+    },
   });
-  const skills = data?.skills ?? [];
+
+  const toggleSkill = (skillId: string) => {
+    const current = isSkillEnabled(skillId);
+    const updated = { ...(superpowersSkills ?? {}), [skillId]: !current };
+    updateAgent.mutate({
+      metadata: { ...((agent.metadata as Record<string, unknown>) ?? {}), superpowersSkills: updated },
+    });
+  };
 
   return (
     <div className="space-y-4">
-      <div className="border border-border rounded-lg p-4 space-y-2">
-        <h3 className="text-sm font-medium">Skills</h3>
-        <p className="text-sm text-muted-foreground">
-          Skills are reusable instruction bundles the agent can invoke from its local tool environment.
-          This view shows the current instructions file and the skills currently visible to the local agent runtime.
-        </p>
-        <p className="text-xs text-muted-foreground">
-          Agent: <span className="font-mono">{agent.name}</span>
-        </p>
-        <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-sm">
-          <div className="text-xs uppercase tracking-wide text-muted-foreground mb-1">
-            Instructions file
+      <div className="border border-border rounded-lg p-4 space-y-4">
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="text-sm font-medium">Superpowers Skills</h3>
+            <p className="text-sm text-muted-foreground">
+              Toggle development workflow skills for this agent. Disabled skills will not be available during runs.
+            </p>
           </div>
-          <div className="font-mono break-all">
-            {instructionsPath ?? "No instructions file configured for this agent."}
-          </div>
+          <span className="text-xs text-muted-foreground whitespace-nowrap ml-4">
+            {enabledCount} of {ALL_SKILL_IDS.length} skills enabled
+          </span>
         </div>
 
-        <div className="space-y-2">
-          <div className="text-xs uppercase tracking-wide text-muted-foreground">
-            Available skills
-          </div>
-          {isLoading ? (
-            <p className="text-sm text-muted-foreground">Loading available skills…</p>
-          ) : error ? (
-            <p className="text-sm text-destructive">
-              {error instanceof Error ? error.message : "Failed to load available skills."}
-            </p>
-          ) : skills.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No local skills were found.</p>
-          ) : (
-            <div className="space-y-2">
-              {skills.map((skill) => (
-                <SkillRow key={skill.name} skill={skill} />
+        {SUPERPOWERS_CATEGORIES.map((category) => (
+          <div key={category.name} className="space-y-2">
+            <div className="text-xs uppercase tracking-wide text-muted-foreground">
+              {category.name}
+            </div>
+            <div className="space-y-1">
+              {category.skills.map((skill) => (
+                <SuperpowersSkillRow
+                  key={skill.id}
+                  skill={skill}
+                  enabled={isSkillEnabled(skill.id)}
+                  onToggle={() => toggleSkill(skill.id)}
+                />
               ))}
             </div>
-          )}
-        </div>
+          </div>
+        ))}
       </div>
     </div>
   );
 }
 
-function SkillRow({ skill }: { skill: AvailableSkill }) {
+function SuperpowersSkillRow({
+  skill,
+  enabled,
+  onToggle,
+}: {
+  skill: { id: string; name: string; description: string };
+  enabled: boolean;
+  onToggle: () => void;
+}) {
   return (
-    <div className="rounded-md border border-border bg-muted/20 px-3 py-2 space-y-1.5">
-      <div className="flex items-center gap-2">
-        <span className="font-mono text-sm">{skill.name}</span>
-        <Badge variant={skill.isPaperclipManaged ? "secondary" : "outline"}>
-          {skill.isPaperclipManaged ? "Paperclip" : "Local"}
-        </Badge>
+    <div className="flex items-center justify-between rounded-md border border-border bg-muted/20 px-3 py-2">
+      <div className="min-w-0 mr-3">
+        <span className="text-sm font-medium">{skill.name}</span>
+        <p className="text-xs text-muted-foreground">{skill.description}</p>
       </div>
-      <p className="text-sm text-muted-foreground">
-        {skill.description || "No description available."}
-      </p>
+      <button
+        className={cn(
+          "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors",
+          enabled ? "bg-green-600" : "bg-muted"
+        )}
+        onClick={onToggle}
+      >
+        <span
+          className={cn(
+            "inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform",
+            enabled ? "translate-x-4.5" : "translate-x-0.5"
+          )}
+        />
+      </button>
     </div>
   );
 }
